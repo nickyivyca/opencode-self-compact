@@ -13,13 +13,30 @@ test("needs exactly one of resume and compact_only", () => {
   assert.throws(() => checkInput({ compact: "k", resume: "", compact_only: false }), /exactly one/)
 })
 
-test("one line of printable ASCII, length limit", () => {
-  assert.throws(() => checkInput({ compact: "a\nb", compact_only: true }), /printable ASCII/)
-  assert.throws(() => checkInput({ compact: "café", compact_only: true }), /printable ASCII/)
-  assert.throws(() => checkInput({ compact: "x".repeat(601), compact_only: true }), /limit is 600/)
-  assert.doesNotThrow(() => checkInput({ compact: "x".repeat(600), compact_only: true }))
+test("length limit: default 4000, configurable", () => {
+  assert.throws(() => checkInput({ compact: "x".repeat(4001), compact_only: true }), /limit is 4000/)
+  assert.doesNotThrow(() => checkInput({ compact: "x".repeat(4000), compact_only: true }))
+  assert.throws(() => checkInput({ compact: "k", resume: "x".repeat(4001) }), /`resume` is 4001/)
   assert.throws(() => checkInput({ compact: "x".repeat(11), compact_only: true }, 10), /limit is 10/)
+  assert.throws(() => checkInput({ compact: "x".repeat(11), compact_only: true }, { maxChars: 10 }), /limit is 10/)
   assert.throws(() => checkInput({ compact: "   ", compact_only: true }), /non-empty/)
+})
+
+test("default format: newlines, tabs and non-ASCII text pass; hidden characters fail", () => {
+  assert.doesNotThrow(() => checkInput({ compact: "keep:\n- the task\n\t- caf\u00e9 \u2014 notes.md \u2192 step 4", resume: "run step 4\nthen stop" }))
+  for (const bad of ["a\u0000b", "a\rb", "a\u001bb", "a\u007fb", "a\u202eb", "a\u200bb", "a\ud800b"]) {
+    assert.throws(() => checkInput({ compact: bad, compact_only: true }), /control or invisible/, JSON.stringify(bad))
+    assert.throws(() => checkInput({ compact: "k", resume: bad }), /control or invisible/, JSON.stringify(bad))
+  }
+})
+
+test("asciiOneLine: one line of printable ASCII", () => {
+  const strict = { asciiOneLine: true }
+  assert.throws(() => checkInput({ compact: "a\nb", compact_only: true }, strict), /printable ASCII/)
+  assert.throws(() => checkInput({ compact: "caf\u00e9", compact_only: true }, strict), /printable ASCII/)
+  assert.throws(() => checkInput({ compact: "k", resume: "a\tb" }, strict), /printable ASCII/)
+  assert.doesNotThrow(() => checkInput({ compact: "x".repeat(600), compact_only: true }, { asciiOneLine: true, maxChars: 600 }))
+  assert.throws(() => checkInput({ compact: "x".repeat(601), compact_only: true }, { asciiOneLine: true, maxChars: 600 }), /limit is 600/)
 })
 
 test("resume must not start with / ! #", () => {

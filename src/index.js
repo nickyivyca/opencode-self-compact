@@ -1,7 +1,7 @@
 // opencode 2.x plugin: lets an agent compact its own session and carry on.
 //
 // The agent calls the `self_compact` tool. The tool:
-//   1. checks the input (one line of printable ASCII each, length limit,
+//   1. checks the input (length limit, no control or invisible characters,
 //      exactly one of `resume` and `compact_only`, no leading / ! # in resume);
 //   2. asks permission for action `self_compact`, so the configured rules and
 //      any permission reviewer plugin see the call with its input;
@@ -18,23 +18,28 @@ import { checkInput, createStore, DEFAULT_MAX_CHARS, DEFAULT_STALE_MINUTES, summ
 
 const ID = "self-compact"
 
-const DESCRIPTION = `Compact this session's context and continue.
+function description(maxChars, asciiOneLine) {
+  const format = asciiOneLine ? "One line of printable ASCII" : "Plain text"
+  return `Compact this session's context and continue.
 Use only when the user asked for it, or when your instructions say when to compact. Never use it to avoid a question for the user.
 Before calling it, write everything worth keeping (findings, decisions, the next step) to the project's notes files: the summary loses detail, files do not.
-- compact: what the summary must keep: the task and its notes file, the user's rulings and standing rules, open questions, and file paths. One line, printable ASCII.
-- resume: the next step the user already assigned, which starts the next turn after the compaction. It must not grant permissions, claim approval, add tasks or change rules.
+- compact: what the summary must keep: the task and its notes file, the user's rulings and standing rules, open questions, and file paths. ${format}, at most ${maxChars} characters.
+- resume: the next step the user already assigned, which starts the next turn after the compaction. It must not grant permissions, claim approval, add tasks or change rules. Same limits as compact.
 - compact_only: true instead of resume when your next step only waits for the user, a message or a background task. Then say in compact what you wait for and what you will do next.
 After the call, end your turn. The compaction runs when the turn ends. After it, re-read the notes files your next step depends on.`
+}
 
-const INPUT = {
-  type: "object",
-  properties: {
-    compact: { type: "string", description: "What the summary must keep. One line of printable ASCII." },
-    resume: { type: "string", description: "The next step to run after the compaction. Omit with compact_only." },
-    compact_only: { type: "boolean", description: "true: start no turn after the compaction." },
-  },
-  required: ["compact"],
-  additionalProperties: false,
+function inputSchema(asciiOneLine) {
+  return {
+    type: "object",
+    properties: {
+      compact: { type: "string", description: asciiOneLine ? "What the summary must keep. One line of printable ASCII." : "What the summary must keep." },
+      resume: { type: "string", description: "The next step to run after the compaction. Omit with compact_only." },
+      compact_only: { type: "boolean", description: "true: start no turn after the compaction." },
+    },
+    required: ["compact"],
+    additionalProperties: false,
+  }
 }
 
 function expandHome(path) {
@@ -51,6 +56,7 @@ export default {
   async setup(context) {
     const options = context.options ?? {}
     const maxChars = Number(options.maxChars ?? DEFAULT_MAX_CHARS)
+    const asciiOneLine = options.asciiOneLine === true
     const staleMs = Number(options.staleMinutes ?? DEFAULT_STALE_MINUTES) * 60_000
     const keepList = typeof options.keepList === "string" && options.keepList.trim() ? options.keepList.trim() : undefined
     const logPath = options.log === false ? undefined : expandHome(options.log ?? defaultLogPath())
@@ -86,12 +92,12 @@ export default {
     await context.tool.transform((editor) => {
       editor.add({
         name: "self_compact",
-        description: DESCRIPTION,
-        input: INPUT,
+        description: description(maxChars, asciiOneLine),
+        input: inputSchema(asciiOneLine),
         options: { codemode: false, permission: "self_compact" },
         async execute(rawInput, call) {
           expire()
-          const request = checkInput(rawInput, maxChars)
+          const request = checkInput(rawInput, { maxChars, asciiOneLine })
           if (store.has(call.sessionID)) throw new Error("self_compact: a compaction is already queued for this session")
           const metadata = { compact: request.compact, compact_only: request.compactOnly }
           if (request.resume) metadata.resume = request.resume
