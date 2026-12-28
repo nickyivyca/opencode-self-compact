@@ -128,7 +128,7 @@ counts from the input limit, so the automatic point is lower.
 ### Let a reviewer allow a nudged compaction
 
 If your review conditions or instruction files allow a compaction only when the user asked for
-one, a reviewer denies the compaction that follows a nudge. The agent's claim that it was nudged
+one, a reviewer can deny the compaction that follows a nudge. The agent's claim that it was nudged
 is not evidence. So after a threshold is passed, the plugin puts its own measurement before the
 conditions in `metadata.review`:
 
