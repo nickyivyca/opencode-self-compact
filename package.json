@@ -1,6 +1,6 @@
 {
   "name": "opencode-self-compact",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "opencode 2.x plugin: a self_compact tool that lets an agent compact its own session, with a reviewed permission ask and an optional resume turn.",
   "type": "module",
   "exports": { ".": "./src/index.js" },

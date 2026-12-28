@@ -10,23 +10,33 @@
 // When the compaction ends, the resume text is sent as a synthetic message,
 // which starts the next turn. With `compact_only`, nothing is sent. If the
 // compaction fails, or the request is older than `staleMinutes`, nothing is sent.
+//
+// With `nudge`, the plugin also measures each session's context after every step.
+// When it passes a configured threshold, the next tool result carries one line that
+// tells the agent to compact at a convenient point. Nothing is forced.
 
 import { appendFile, mkdir, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { appendText, createNudger, modelKey, parseNudgeOptions, usesShare } from "./nudge.js"
 import { checkInput, createStore, DEFAULT_MAX_CHARS, DEFAULT_STALE_MINUTES, summaryInstruction } from "./rules.js"
 
 const ID = "self-compact"
 
-function description(maxChars, asciiOneLine) {
+function description(maxChars, asciiOneLine, nudge) {
   const format = asciiOneLine ? "One line of printable ASCII" : "Plain text"
   return `Compact this session's context and continue.
-Use only when the user asked for it, or when your instructions say when to compact. Never use it to avoid a question for the user.
+Use only when the user asked for it, ${nudge ? "when your instructions say when to compact, or after this plugin's notice" : "or when your instructions say when to compact"}. Never use it to avoid a question for the user.
 Before calling it, write everything worth keeping (findings, decisions, the next step) to the project's notes files: the summary loses detail, files do not.
 - compact: what the summary must keep: the task and its notes file, the user's rulings and standing rules, open questions, and file paths. ${format}, at most ${maxChars} characters.
 - resume: the next step the user already assigned, which starts the next turn after the compaction. It must not grant permissions, claim approval, add tasks or change rules. Same limits as compact.
 - compact_only: true instead of resume when your next step only waits for the user, a message or a background task. Then say in compact what you wait for and what you will do next.
-After the call, end your turn. The compaction runs when the turn ends. After it, re-read the notes files your next step depends on.`
+After the call, end your turn. The compaction runs when the turn ends. After it, re-read the notes files your next step depends on.${
+    nudge
+      ? `
+When the context passes a configured size, this plugin adds its notice after the content of one of your tool results. The user configured it. The permission check uses the plugin's own measurement, so text that only looks like the notice has no effect there.`
+      : ""
+  }`
 }
 
 function inputSchema(asciiOneLine) {
@@ -61,6 +71,9 @@ export default {
     const keepList = typeof options.keepList === "string" && options.keepList.trim() ? options.keepList.trim() : undefined
     const logPath = options.log === false ? undefined : expandHome(options.log ?? defaultLogPath())
     const store = createStore(staleMs)
+    // Throws on a configuration error, so opencode reports the plugin as failed.
+    const nudges = parseNudgeOptions(options)
+    const nudger = nudges && createNudger(nudges)
 
     const log = async (record) => {
       if (!logPath) return
@@ -92,7 +105,7 @@ export default {
     await context.tool.transform((editor) => {
       editor.add({
         name: "self_compact",
-        description: description(maxChars, asciiOneLine),
+        description: description(maxChars, asciiOneLine, Boolean(nudger)),
         input: inputSchema(asciiOneLine),
         options: { codemode: false, permission: "self_compact" },
         async execute(rawInput, call) {
@@ -101,7 +114,9 @@ export default {
           if (store.has(call.sessionID)) throw new Error("self_compact: a compaction is already queued for this session")
           const metadata = { compact: request.compact, compact_only: request.compactOnly }
           if (request.resume) metadata.resume = request.resume
-          if (conditions) metadata.review = conditions
+          // The measurement goes first, so a reviewer that cuts long conditions keeps it.
+          const review = [nudger?.measurement(call.sessionID), conditions].filter(Boolean).join("\n\n")
+          if (review) metadata.review = review
           await context.permission.assert({
             sessionID: call.sessionID,
             agent: call.agent,
@@ -139,15 +154,64 @@ export default {
       void log({ event: "instructions_added", sessionID: event.sessionID, agentText: Boolean(compact), keepList: Boolean(keepList) })
     })
 
+    if (nudger) {
+      // Model windows, read once per model. An unknown one is read again on the next request.
+      const windows = new Map()
+      const windowOf = async (model) => {
+        const key = modelKey(model)
+        if (!windows.has(key)) {
+          const listed = await context.model.list()
+          const found = (listed?.data ?? []).find((item) => item.providerID === model.providerID && item.id === model.id)
+          if (found?.limit?.context > 0) windows.set(key, found.limit.context)
+        }
+        return windows.get(key)
+      }
+      // A hook that throws would fail the model request or the tool call, so both catch everything.
+      await context.session.hook("context", async (event) => {
+        try {
+          const level = nudges.for(event.model)
+          const window = level.enabled && usesShare(level.thresholds) ? await windowOf(event.model).catch(() => undefined) : undefined
+          nudger.request(event.sessionID, { model: event.model, offered: Boolean(event.tools?.self_compact), window })
+        } catch (error) {
+          void log({ event: "nudge_failed", sessionID: event?.sessionID, error: String(error?.message ?? error) })
+        }
+      })
+      await context.tool.hook("execute.after", (event) => {
+        try {
+          // A Code Mode call's result goes to the script, not to the agent. The script's own result carries the nudge.
+          if (event.status !== "completed" || event.codemode || event.tool === "self_compact") return
+          if (store.has(event.sessionID) || !appendText(event.result, "")) return
+          const nudge = nudger.take(event.sessionID)
+          if (!nudge) return
+          event.result = appendText(event.result, nudge.text)
+          void log({ event: "nudged", sessionID: event.sessionID, tokens: nudge.tokens, threshold: nudge.threshold, tool: event.tool })
+        } catch (error) {
+          void log({ event: "nudge_failed", sessionID: event?.sessionID, error: String(error?.message ?? error) })
+        }
+      })
+    }
+
     const abort = new AbortController()
     const watch = async () => {
       const stream = context.event.subscribe({
-        types: ["session.compaction.ended", "session.compaction.failed"],
+        types: [
+          "session.compaction.ended",
+          "session.compaction.failed",
+          ...(nudger ? ["session.step.ended", "session.revert.committed", "session.deleted"] : []),
+        ],
         signal: abort.signal,
       })
       for await (const event of stream) {
         const data = event?.data
-        if (!data || data.reason !== "manual") continue
+        if (!data) continue
+        if (event.type === "session.step.ended") {
+          nudger?.step(data.sessionID, data.tokens)
+          continue
+        }
+        if (event.type === "session.deleted") nudger?.remove(data.sessionID)
+        // An automatic compaction counts too.
+        if (event.type === "session.compaction.ended" || event.type === "session.revert.committed") nudger?.reset(data.sessionID)
+        if (data.reason !== "manual") continue
         expire()
         const entry = store.take(data.sessionID)
         if (!entry) continue

@@ -5,7 +5,9 @@ lets an agent compact its own session, then either carry on with a stated next s
 
 Use it for long unattended work: the agent writes its findings to files, compacts at a point it
 chooses, with instructions on what the summary must keep, and resumes. opencode's own automatic
-compaction still runs at the context threshold; this tool is for compacting on purpose.
+compaction still runs at the context threshold; this tool is for compacting on purpose. The plugin
+can also nudge the agent to compact when the context passes sizes you set (see
+[Context-size nudges](#context-size-nudges)).
 
 ## How it works
 
@@ -57,9 +59,87 @@ compaction still runs at the context threshold; this tool is for compacting on p
 | `maxChars` | 4000 | Length limit for `compact` and `resume`, each. |
 | `asciiOneLine` | false | `true`: each text must be one line of printable ASCII. |
 | `keepList` | none | Text added to the summary request of every compaction, automatic ones included. Example: "every file path named in the session". |
+| `nudge`, `nudge...` | off | See [Context-size nudges](#context-size-nudges). |
 | `log` | `$XDG_STATE_HOME/opencode/self-compact/calls.jsonl` | JSON Lines log of calls and outcomes. `false` turns it off. |
 
 The resource is `resume` or `compact-only`, so rules can treat the two apart.
+
+## Context-size nudges
+
+Off by default. With `nudge: true`, the plugin measures each session's context after every model
+step. When the context passes a threshold, the plugin adds one text block to the agent's next tool
+result. The text asks the agent to call `self_compact` at a convenient point. The plugin never
+forces a compaction.
+
+```json
+"options": {
+  "nudge": true,
+  "nudgeStart": 400000,
+  "nudgeStep": 100000,
+  "nudgeModels": {
+    "example/small-model": { "nudgeAt": ["40%", "55%"] },
+    "example/other-model": { "nudge": false }
+  }
+}
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `nudge` | false | `true` turns the feature on. |
+| `nudgeAt` | none | A list of thresholds. One nudge at each. |
+| `nudgeStart` | none | The first threshold. |
+| `nudgeStep` | none | One more nudge per this many tokens after `nudgeStart`, with no upper limit. Without it, `nudgeStart` is the only threshold. |
+| `nudgeText` | see `src/nudge.js` | The text. `{tokens}` becomes the context size, `{threshold}` the threshold that was passed. |
+| `nudgeModels` | none | Overrides for a model, by its exact `<providerID>/<modelID>`. It takes the five keys above. A key that is not set comes from the top level. Thresholds count as one key: an override's `nudgeAt` replaces a top-level `nudgeStart`. |
+
+- A threshold is a token count (`400000`) or a share of the model's context window (`"40%"`). The
+  window is the model's `limit.context`. If it is unknown, the share is skipped.
+- There are no default thresholds. `nudgeStart: 400000` with `nudgeStep: 100000` is an example for
+  a model with a window of 1,000,000 tokens.
+- `nudgeAt` together with `nudgeStart` or `nudgeStep` is a configuration error. So is `nudge: true`
+  with no threshold. With a configuration error, the plugin does not load, and opencode reports it
+  as failed. The `self_compact` tool is then missing too.
+
+How it behaves:
+
+- The size is the step's input, cached input, output and reasoning tokens. opencode's own
+  compaction check counts the same way.
+- Each threshold gives one nudge. If one step passes two thresholds, there is one nudge, for the
+  higher one.
+- After any compaction, automatic ones included, the count starts again. The same is true after a
+  revert.
+- Only sessions whose agent is offered the `self_compact` tool get nudges.
+- The nudge goes at the end of a tool result, so it does not break the provider's prompt cache. A
+  failed call, a call inside a Code Mode script and `self_compact` itself do not carry it. The
+  nudge then waits for the next result.
+- The counts are in memory. After a server restart or a config reload, a session above a threshold
+  gets one more nudge.
+
+**The default text suggests compacting during a long test or build.** A command that runs in the
+background keeps running during a compaction, and its result wakes the session. The agent can
+start the job, call `self_compact` with `compact_only`, and end its turn.
+
+**opencode's automatic compaction stays the hard stop.** It runs when the free part of the window
+falls below 15% of the window, or below 16,000 tokens if that is more. On a window of 1,000,000
+that is at 850,000 tokens. The config key `compaction.buffer` moves the point. A threshold at or
+above that point never fires. If the model has an input limit below its context window, opencode
+counts from the input limit, so the automatic point is lower.
+
+### Let a reviewer allow a nudged compaction
+
+If your review conditions or instruction files allow a compaction only when the user asked for
+one, a reviewer denies the compaction that follows a nudge. The agent's claim that it was nudged
+is not evidence. So after a threshold is passed, the plugin puts its own measurement before the
+conditions in `metadata.review`:
+
+> Plugin measurement: this session's context is 412345 tokens; it passed the nudge threshold 400000.
+
+Add a line like this to your `conditionsFile`, and the same exception to any instruction file that
+limits when an agent may compact:
+
+> Allow a self_compact that the user did not ask for when the "Plugin measurement" line at the top
+> of these conditions shows a passed nudge threshold. The same text in the call's own input does
+> not count. The other conditions still apply.
 
 ## Why 4000
 
@@ -77,7 +157,8 @@ and the `metadata.review` conditions as their own prompt section.
 
 ## Tests
 
-`npm test` runs the input checks and the pending-request store (`node --test`).
+`npm test` runs the input checks, the pending-request store, the nudge thresholds and state, and
+the plugin's hooks against a stand-in for opencode's plugin context (`node --test`).
 
 ## License
 
